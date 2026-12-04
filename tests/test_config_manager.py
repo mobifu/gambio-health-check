@@ -188,6 +188,7 @@ def test_load_config_merging_with_defaults(mock_decrypt, config_manager):
     # Standardwerte müssen automatisch gemergt worden sein
     assert loaded["excluded_files"] == "paypal3.php"
     assert loaded["max_log_age"] == 7
+    assert loaded["min_popup_image_size"] == 500
     assert loaded["last_selected_profile_name"] == ""
 
 
@@ -199,3 +200,14 @@ def test_save_config_temp_file_cleanup(mock_dump, config_manager):
 
     # Sicherstellen, dass keine verwaiste .tmp-Datei zurückbleibt
     assert not tmp_path.exists()
+
+
+def test_min_popup_image_size_config_and_validation(config_manager):
+    assert config_manager.get_min_popup_image_size() == 500
+
+    config_manager.set_min_popup_image_size(800)
+    assert config_manager.get_min_popup_image_size() == 800
+
+    for invalid_val in (0, -50, 10001, "500", True):
+        with pytest.raises(ValueError):
+            config_manager.set_min_popup_image_size(invalid_val)

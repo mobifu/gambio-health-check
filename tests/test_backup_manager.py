@@ -178,3 +178,22 @@ def test_backup_manager_zip_slip_protection(tmp_path: Path):
     restore_target = tmp_path / "extracted"
     with pytest.raises(ValueError, match="Zip Slip Versuch erkannt"):
         bm.restore_archive("malicious.zip", restore_target)
+
+
+def test_backup_manager_blocks_sibling_prefix_bypass(tmp_path: Path):
+    """Stellt sicher, dass Geschwisterordner mit gleichem Pfad-Präfix blockiert werden."""
+    bm = BackupManager(str(tmp_path / "backups"))
+    sibling = tmp_path / "backups_evil"
+    sibling.mkdir()
+    (sibling / "secret.zip").write_bytes(b"secret")
+
+    with pytest.raises(ValueError, match="Sicherheitsrisiko erkannt"):
+        bm.delete_backup("../backups_evil/secret.zip")
+
+    malicious_zip = bm.base_dir / "prefix_slip.zip"
+    with zipfile.ZipFile(malicious_zip, "w") as z:
+        z.writestr("../extracted_evil/pwn.txt", "evil")
+
+    restore_target = tmp_path / "extracted"
+    with pytest.raises(ValueError, match="Zip Slip Versuch erkannt"):
+        bm.restore_archive("prefix_slip.zip", restore_target)

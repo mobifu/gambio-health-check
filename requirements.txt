@@ -9,3 +9,4 @@ phply>=1.2.5
 pre-commit>=3.5.0
 ruff>=0.1.0
 bandit>=1.7.5
+vulture>=2.11

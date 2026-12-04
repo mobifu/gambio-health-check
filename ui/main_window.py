@@ -13,7 +13,7 @@ import stat
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
+from typing import Any, Callable, Optional
 
 try:
     import requests  # type: ignore
@@ -24,7 +24,7 @@ try:
 except ImportError:
     paramiko = None
 
-from PySide6.QtCore import Qt, QThread, Signal  # Added QSize for QMovie scaling
+from PySide6.QtCore import Qt, QThread, QTimer, Signal  # Added QSize for QMovie scaling
 from PySide6.QtGui import QShowEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -50,6 +50,13 @@ from PySide6.QtWidgets import (
 
 from config.config_manager import ConfigManager
 from core.hash_engine import HashCheckEngine
+from core.image_checker import (
+    MIN_SHORTEST_SIDE_PX,
+    POPUP_IMAGES_DIR,
+    PopupImageIssue,
+    PopupImageScanReport,
+    export_popup_images_csv,
+)
 from core.logger import HealthCheckLogger
 from core.reporting import generate_html_report, generate_pdf_report
 from security.exceptions import (
@@ -65,6 +72,7 @@ from ui.workers import (
     HealthCheckWorker,
     LegacyDeleteWorker,
     LogfileWorker,
+    PopupImageScannerWorker,
 )
 
 logger = logging.getLogger(__name__)
@@ -93,6 +101,7 @@ def open_path(path: str | Path) -> None:
 
 class HealthCheckPage(QWidget):
     result_signal = Signal(str, str)
+    status_update_signal = Signal(str)
     """
     Führt System-Integritätsprüfungen für Gambio-Shops durch.
     Prüft Konnektivität, Dateistruktur, Versionen und Berechtigungen.
@@ -110,11 +119,18 @@ class HealthCheckPage(QWidget):
         self.current_logger: Optional[HealthCheckLogger] = None
         self.current_legacy_files: list[str] = []
         self.current_bak_files: list[str] = []
+        self.current_small_popup_images: list[PopupImageIssue] = []
+        self.current_unreadable_popup_images: list[str] = []
+        self.current_unreadable_popup_reasons: dict[str, str] = {}
+        self.current_popup_scan_shop_url: str = ""
+        self.current_popup_scan_min_size: int = MIN_SHORTEST_SIDE_PX
         self.worker: Optional[HealthCheckWorker] = None
         self.delete_worker: Optional[LegacyDeleteWorker] = None
         self.bak_worker: Optional[BakFileScannerWorker] = None
         self.log_worker: Optional[LogfileWorker] = None
+        self.image_worker: PopupImageScannerWorker | None = None
         self._setup_ui()
+        self.status_update_signal.connect(self.status_label.setText)
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -215,6 +231,19 @@ class HealthCheckPage(QWidget):
         logfile_layout.addWidget(self.btn_scan_logs)
         logfile_layout.addWidget(self.btn_cleanup_logs)
         layout.addWidget(logfile_group)
+
+        # Popup-Bilder-Prüfung Gruppe
+        popup_images_group = QGroupBox("Popup-Bilder Prüfung")
+        popup_images_layout = QHBoxLayout(popup_images_group)
+        self.btn_scan_popup_images = QPushButton()
+        self.btn_scan_popup_images.clicked.connect(self._scan_popup_images)
+        self.btn_export_popup_images_csv = QPushButton("Ergebnis als CSV speichern")
+        self.btn_export_popup_images_csv.setEnabled(False)
+        self.btn_export_popup_images_csv.clicked.connect(self._export_popup_images_csv)
+        self._refresh_popup_image_labels()
+        popup_images_layout.addWidget(self.btn_scan_popup_images)
+        popup_images_layout.addWidget(self.btn_export_popup_images_csv)
+        layout.addWidget(popup_images_group)
 
         # Hash-Check-Aktionen
         hash_group = QGroupBox("Integritäts- & Hash-Check")
@@ -443,6 +472,8 @@ class HealthCheckPage(QWidget):
         """Sendet sicher Status-Updates an die GUI, egal ob im Thread oder nicht."""
         if hasattr(self, "worker") and self.worker and self.worker.isRunning():
             self.worker.progress_signal.emit(message)
+        elif QThread.currentThread() != self.thread():
+            self.status_update_signal.emit(message)
         else:
             self.status_label.setText(message)
 
@@ -493,16 +524,33 @@ class HealthCheckPage(QWidget):
             self.bak_worker.cancel()
         if hasattr(self, "log_worker") and self.log_worker and self.log_worker.isRunning():
             self.log_worker.cancel()
+        if hasattr(self, "image_worker") and self.image_worker and self.image_worker.isRunning():
+            self.image_worker.cancel()
 
     def _cancel_health_check(self) -> None:
-        """Bricht den laufenden Health-Check ab."""
+        """Bricht den laufenden Health-Check oder aktive Einzel-Scans ab."""
+        cancelled_any = False
         if hasattr(self, "worker") and self.worker and self.worker.isRunning():
             self.worker.cancel()
             self.status_label.setText("Health-Check wird abgebrochen...")
             self._add_result("Health-Check manuell abgebrochen.", "warn")
-            # Der Worker wird sein finished_signal senden, welches check_finished aufruft
-            # und die UI zurücksetzt.
-        else:
+            cancelled_any = True
+        if hasattr(self, "image_worker") and self.image_worker and self.image_worker.isRunning():
+            self.image_worker.cancel()
+            self.status_label.setText("Popup-Bilder-Prüfung wird abgebrochen...")
+            self._add_result("Popup-Bilder-Prüfung manuell abgebrochen.", "warn")
+            cancelled_any = True
+        if hasattr(self, "bak_worker") and self.bak_worker and self.bak_worker.isRunning():
+            self.bak_worker.cancel()
+            self.status_label.setText(".bak-Scan wird abgebrochen...")
+            self._add_result(".bak-Scan manuell abgebrochen.", "warn")
+            cancelled_any = True
+        if hasattr(self, "log_worker") and self.log_worker and self.log_worker.isRunning():
+            self.log_worker.cancel()
+            self.status_label.setText("Logfile-Scan wird abgebrochen...")
+            self._add_result("Logfile-Scan manuell abgebrochen.", "warn")
+            cancelled_any = True
+        if not cancelled_any:
             self.status_label.setText("Kein Health-Check läuft.")
 
     def _ensure_connection(self, conn: Any, profile: Optional[dict[str, Any]] = None) -> Any:
@@ -970,9 +1018,13 @@ class HealthCheckPage(QWidget):
                     try:
                         import html
 
-                        with open(path, "w", encoding="utf-8") as f:
+                        resolved_out = Path(path).resolve()
+                        safe_profile = html.escape(profile_name, quote=True)
+                        with resolved_out.open("w", encoding="utf-8") as f:
                             f.write(
-                                f"<html><head><meta charset='utf-8'><title>Logfile Fehlerbericht für {profile_name}</title>\n"
+                                "<!DOCTYPE html><html lang='de'><head><meta charset='utf-8'>"
+                                "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline';\">"
+                                f"<title>Logfile Fehlerbericht für {safe_profile}</title>\n"
                             )
                             f.write("<style>\n")
                             f.write(
@@ -984,7 +1036,7 @@ class HealthCheckPage(QWidget):
                             )
                             f.write("</style>\n")
                             f.write("</head><body>\n")
-                            f.write(f"<h2>Logfile Fehlerbericht für {html.escape(profile_name)}</h2>\n")
+                            f.write(f"<h2>Logfile Fehlerbericht für {safe_profile}</h2>\n")
                             for err in errors_found:
                                 safe_err = html.escape(err)
                                 f.write(f"<div class='error'>{safe_err}</div>\n")
@@ -1035,6 +1087,210 @@ class HealthCheckPage(QWidget):
         self.auth_manager.update_activity()
 
         self._add_result(f"Bereinigung abgeschlossen: {len(files_deleted)} Dateien gelöscht.", "ok")
+
+    def _get_min_popup_image_size(self) -> int:
+        """Liest die konfigurierte Mindestgröße für Popup-Bilder mit Fallback auf 500 px."""
+        getter = getattr(self.config_manager, "get_min_popup_image_size", None)
+        if callable(getter):
+            val = getter()
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+                return val
+        return MIN_SHORTEST_SIDE_PX
+
+    def _refresh_popup_image_labels(self) -> None:
+        """Aktualisiert Beschriftung und Tooltips der Popup-Bilder-Buttons anhand der Konfiguration."""
+        min_size = self._get_min_popup_image_size()
+        self.btn_scan_popup_images.setText(f"Popup-Bilder prüfen (< {min_size}px)")
+        self.btn_scan_popup_images.setToolTip(
+            f"Prüft rekursiv alle Bilder in '{POPUP_IMAGES_DIR}' inkl. Unterordner "
+            f"(kürzeste Seite darf nicht unter {min_size}px sein)."
+        )
+        self.btn_export_popup_images_csv.setToolTip(
+            f"Speichert alle zu kleinen Popup-Bilder (< {min_size}px) sowie Bilder mit nicht "
+            "ermittelbarer Größe als CSV-Datei."
+        )
+
+    def _scan_popup_images(self) -> None:
+        """Startet die separate Prüfung aller Popup-Bilder inkl. Unterordner."""
+        try:
+            self.auth_manager.require_active_session()
+            self.auth_manager.update_activity()
+        except SessionExpiredError:
+            show_error("Sitzung abgelaufen. Bitte erneut anmelden.")
+            return
+
+        profile_idx = self.combo_profiles.currentIndex()
+        profiles = self.config_manager.get_profiles()
+        if profile_idx < 0 or profile_idx >= len(profiles):
+            show_error("Bitte wählen Sie ein Shop-Profil aus.")
+            return
+        profile = profiles[profile_idx]
+
+        min_size = self._get_min_popup_image_size()
+        self._refresh_popup_image_labels()
+
+        self.current_small_popup_images = []
+        self.current_unreadable_popup_images = []
+        self.current_unreadable_popup_reasons = {}
+        self.current_popup_scan_shop_url = self._resolve_profile_shop_url(profile)
+        self.current_popup_scan_min_size = min_size
+        self.btn_scan_popup_images.setEnabled(False)
+        self.btn_export_popup_images_csv.setEnabled(False)
+        self.btn_run.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.spinner_bar.show()
+        self._add_result(
+            f"--- Starte Popup-Bilder-Prüfung ({POPUP_IMAGES_DIR}, min. {min_size}px) ---",
+            "ok",
+        )
+
+        self.image_worker = PopupImageScannerWorker(
+            self,
+            profile,
+            min_shortest_side=min_size,
+            base_dir=POPUP_IMAGES_DIR,
+        )
+        self.image_worker.progress_signal.connect(self._emit_progress, Qt.ConnectionType.QueuedConnection)
+        self.image_worker.result_signal.connect(self._add_result, Qt.ConnectionType.QueuedConnection)
+        self.image_worker.finished_signal.connect(
+            self._on_popup_images_scan_finished,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self.image_worker.start()
+
+    def _on_popup_images_scan_finished(self, report: PopupImageScanReport | None) -> None:
+        """Verarbeitet das Ergebnis des Popup-Bilder-Scans und bietet den CSV-Export an."""
+        self.spinner_bar.hide()
+        self.btn_scan_popup_images.setEnabled(True)
+        self.btn_run.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+        self.auth_manager.update_activity()
+
+        if report is None:
+            self.current_small_popup_images = []
+            self.current_unreadable_popup_images = []
+            self.current_unreadable_popup_reasons = {}
+            self.btn_export_popup_images_csv.setEnabled(False)
+            self.status_label.setText("Popup-Bilder-Prüfung beendet.")
+            return
+
+        self.current_small_popup_images = list(report.too_small_images)
+        self.current_unreadable_popup_images = list(report.unreadable_files)
+        self.current_unreadable_popup_reasons = dict(report.unreadable_reasons)
+        self.current_popup_scan_min_size = report.min_required
+        has_exportable_findings = bool(self.current_small_popup_images or self.current_unreadable_popup_images)
+        self.btn_export_popup_images_csv.setEnabled(has_exportable_findings)
+
+        if report.cancelled:
+            self.status_label.setText("Popup-Bilder-Prüfung abgebrochen.")
+            return
+
+        self.status_label.setText("Popup-Bilder-Prüfung beendet.")
+
+        if has_exportable_findings:
+            # Dialog erst im nächsten Event-Loop-Durchlauf öffnen, damit das Hauptfenster
+            # vorher vollständig neu gezeichnet werden kann (verhindert weißes/eingefrorenes Fenster).
+            min_required = report.min_required
+            QTimer.singleShot(0, lambda: self._prompt_popup_images_csv_export(min_required))
+
+    def _prompt_popup_images_csv_export(self, min_required: int = MIN_SHORTEST_SIDE_PX) -> None:
+        """Fragt nach abgeschlossenem Scan, ob die gefundenen Popup-Bilder als CSV gespeichert werden sollen."""
+        small_count = len(self.current_small_popup_images)
+        unreadable_count = len(self.current_unreadable_popup_images)
+        if small_count == 0 and unreadable_count == 0:
+            return
+
+        if small_count > 0 and unreadable_count > 0:
+            title = "Auffällige Popup-Bilder gefunden"
+            message = (
+                f"Es wurden {small_count} Popup-Bilder mit einer kürzesten Seite unter {min_required}px "
+                f"sowie {unreadable_count} Bild(er) mit nicht ermittelbarer Größe gefunden.\n"
+                "Möchten Sie alle Einträge jetzt in einer CSV-Datei speichern?"
+            )
+        elif small_count > 0:
+            title = "Zu kleine Popup-Bilder gefunden"
+            message = (
+                f"Es wurden {small_count} Popup-Bilder mit einer kürzesten Seite unter {min_required}px gefunden.\n"
+                "Möchten Sie diese jetzt in einer CSV-Datei speichern?"
+            )
+        else:
+            title = "Nicht ermittelbare Popup-Bilder gefunden"
+            message = (
+                f"Bei {unreadable_count} Popup-Bild(ern) konnte die Größe nicht ermittelt werden.\n"
+                "Möchten Sie diese Liste zur manuellen Prüfung jetzt in einer CSV-Datei speichern?"
+            )
+
+        reply = QMessageBox.question(
+            self,
+            title,
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._export_popup_images_csv()
+
+    @staticmethod
+    def _resolve_profile_shop_url(profile: dict[str, Any]) -> str:
+        """Ermittelt die Basis-Shop-URL aus dem Profil (mit Fallback auf den Host)."""
+        shop_url = str(profile.get("shop_url", "")).strip()
+        if shop_url:
+            return shop_url
+        host = str(profile.get("host", "")).strip()
+        if not host:
+            return ""
+        clean_host = re.sub(r"^[a-zA-Z]+://", "", host).strip("/")
+        return f"https://{clean_host}" if clean_host else ""
+
+    def _export_popup_images_csv(self) -> None:
+        """Speichert alle zu kleinen sowie nicht ermittelbaren Popup-Bilder inkl. URL in einer CSV-Datei."""
+        total_entries = len(self.current_small_popup_images) + len(self.current_unreadable_popup_images)
+        if total_entries == 0:
+            show_error("Keine auffälligen Popup-Bilder zum Exportieren vorhanden.")
+            return
+
+        shop_url = self.current_popup_scan_shop_url
+        if not shop_url:
+            profile_idx = self.combo_profiles.currentIndex()
+            profiles = self.config_manager.get_profiles()
+            if 0 <= profile_idx < len(profiles):
+                shop_url = self._resolve_profile_shop_url(profiles[profile_idx])
+
+        profile_name = self.combo_profiles.currentText().strip()
+        safe_profile = re.sub(r'[\\/*?:"<>| ]', "_", profile_name) or "shop"
+        default_filename = f"{safe_profile}_popup_images_pruefung.csv"
+
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Popup-Bilder-Prüfergebnis als CSV speichern",
+            default_filename,
+            "CSV-Dateien (*.csv)",
+        )
+        if not path:
+            return
+
+        if not path.lower().endswith(".csv"):
+            path = f"{path}.csv"
+
+        try:
+            saved_path = export_popup_images_csv(
+                self.current_small_popup_images,
+                path,
+                unreadable_files=self.current_unreadable_popup_images,
+                min_required=self.current_popup_scan_min_size,
+                shop_url=shop_url,
+                unreadable_reasons=self.current_unreadable_popup_reasons,
+            )
+            self._add_result(f"CSV-Datei gespeichert: {saved_path}", "ok")
+            QMessageBox.information(
+                self,
+                "Erfolg",
+                f"CSV-Datei mit {total_entries} Eintrag/Einträgen "
+                f"({len(self.current_small_popup_images)} zu klein, "
+                f"{len(self.current_unreadable_popup_images)} nicht ermittelbar) wurde erfolgreich gespeichert:\n"
+                f"{saved_path}",
+            )
+        except Exception as e:
+            show_error(f"Fehler beim Speichern der CSV-Datei: {e}")
 
     def _delete_bak_files(self) -> None:
         if not self.current_bak_files:
@@ -1310,7 +1566,6 @@ class HealthCheckPage(QWidget):
         temp_php_filename = "hc_php_version_check.php"
 
         shop_url = profile.get("shop_url", "").strip()
-        remote_path_from_profile = profile.get("remote_path", "").strip()
 
         # Fallback für shop_url, falls nicht gesetzt
         if not shop_url:
@@ -1399,7 +1654,6 @@ class HealthCheckPage(QWidget):
             log(f"Versuche Abfrage via: {full_http_url}", "ok")
 
             # 2. HTTP-Aufruf mit Retry-Logik
-            php_version = None
             if self.worker and self.worker._is_cancelled:
                 return {}
             for attempt in range(1, 4):
@@ -2257,6 +2511,7 @@ class HealthCheckPage(QWidget):
         """Wird aufgerufen, wenn die Seite angezeigt wird."""
         super().showEvent(event)
         self._load_profiles()
+        self._refresh_popup_image_labels()
 
     def _get_php_compat_from_shop(
         self,
@@ -2594,6 +2849,15 @@ class ConfigPage(QWidget):
         self.spin_max_log_age.setSuffix(" Tage")
         general_layout.addRow("Maximales Alter der Logfiles:", self.spin_max_log_age)
 
+        self.spin_min_popup_image_size = QSpinBox()
+        self.spin_min_popup_image_size.setRange(1, 10000)
+        self.spin_min_popup_image_size.setSingleStep(50)
+        self.spin_min_popup_image_size.setSuffix(" px")
+        self.spin_min_popup_image_size.setToolTip(
+            "Mindestgröße für die kürzeste Bildseite bei der Popup-Bilder-Prüfung (Standard: 500 px)."
+        )
+        general_layout.addRow("Mindestgröße Popup-Bilder (kürzeste Seite):", self.spin_min_popup_image_size)
+
         self.btn_save_general = QPushButton("Einstellungen speichern")
         self.btn_save_general.clicked.connect(self._save_general_settings)
         general_layout.addRow(self.btn_save_general)
@@ -2630,6 +2894,7 @@ class ConfigPage(QWidget):
             # Lade allgemeine Einstellungen
             self.edit_excluded_files.setText(self.config_manager.get_excluded_files())
             self.spin_max_log_age.setValue(self.config_manager.get_max_log_age())
+            self.spin_min_popup_image_size.setValue(self.config_manager.get_min_popup_image_size())
             profiles = self.config_manager.get_profiles()
             if not profiles:
                 self.combo_profiles.addItem("Keine Profile vorhanden")
@@ -2922,6 +3187,7 @@ class ConfigPage(QWidget):
             excluded_files = self.edit_excluded_files.text()
             self.config_manager.set_excluded_files(excluded_files)
             self.config_manager.set_max_log_age(self.spin_max_log_age.value())
+            self.config_manager.set_min_popup_image_size(self.spin_min_popup_image_size.value())
             self.config_manager.save_current_config(current_password)
             QMessageBox.information(self, "Erfolg", "Allgemeine Einstellungen erfolgreich gespeichert.")
         except SessionExpiredError as e:

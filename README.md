@@ -45,7 +45,8 @@ Im Gegensatz zu Cloud-basierten Lösungen arbeitet dieses Tool vollständig **lo
 *   **Plugin-Kompatibilitäts-Scan:** Analysiert das `/GXModules`-Verzeichnis über einen Abstract Syntax Tree (AST) Scanner auf Drittanbieter-Module mit veraltetem Code (z. B. alte PHP 4-Konstruktoren, entfernte PHP 8-Funktionen). Core-Module können ausgeklammert werden. Falls `phply` nicht installiert oder nicht korrekt initialisiert ist, wechselt der Scanner automatisch in den robusten Regex-Fallback-Modus.
     > **Wichtig:** Ein Fund bedeutet nicht zwingend einen fatalen Fehler. Es kann sich um ungenutzten (toten) Code handeln. Durch den AST-basierten Scan werden False Positives (z. B. Methoden mit identischem Namen wie veraltete Funktionen) jedoch bereits weitestgehend eliminiert. Falls eine Datei jedoch Syntaxfehler enthält und nicht analysiert werden kann, wird auf einen Text-Scan zurückgegriffen.
 *   **Backup-Datei Scanner:** Asynchrone Suche nach potenziell unsicheren `.bak`-Dateien auf dem Server, um alte Code-Stände oder Konfigurationen aufzuspüren und sicher zu entfernen.
-*   **Logfile Scanner & Cleanup:** Analysiert Logfiles auf kritische Fehler (z.B. "ERROR", "FATAL") mit Exportfunktion für den Gambio-Support und bereinigt alte Logfiles automatisch nach konfigurierbarem Alter.
+*   **Logfile Scanner & Cleanup:** Analysiert Logfiles auf kritische Fehler (z.B. "ERROR", "FATAL") mit DoS-Leselimit (10 MB pro Datei), XSS-/CSP-gehärtetem HTML-Export für den Gambio-Support und automatischer Bereinigung alter Logfiles nach konfigurierbarem Alter.
+*   **Popup-Bilder-Prüfung (Mindestgröße konfigurierbar, Standard: 500 px):** Separater, asynchroner Scan von `images/product_images/popup_images` inklusive aller Unterordner (inkl. Symlinks, mehrstufigem FTP-`MLSD`/`LIST`/`NLST`-Fallback und automatischem Reconnect bei Verbindungsabbrüchen) über FTP/FTPS und SFTP. Prüft die Abmessungen der Produktbilder (JPEG/JFIF, PNG, GIF, WebP, BMP, TIFF, AVIF) threadsicher und ressourcenschonend über den reinen Python-Header-Parser mit gedrosselten UI-Updates gegen die unter *Konfiguration* frei definierbare Mindestgröße (Standard: 500 px), meldet sowohl zu kleine Bilder als auch Bilder mit nicht ermittelbarer Größe (inkl. Fehlerdiagnose) und speichert alle Funde mit direkt kopierbarer Bild-`URL` und `Status`-Spalte vollständig in einer Excel-kompatiblen CSV-Datei (UTF-8 mit BOM, atomarer Export, Schutz vor CSV-Formula-Injection).
 *   **Altlasten-Bereinigung:** Intelligente Analyse und sicheres Löschen verwaister Dateien **und Ordner** aus alten Update-Paketen. Der Check erkennt jetzt zuverlässig sowohl Dateien mit Extension als auch Ordner ohne Extension in `to_delete.php` und prüft deren Existenz über FTP/SFTP (mit NLST-Fallback für Ordner).
     > **Sicherheitsmechanismus (Backup-Zwang):** Um versehentliche Datenverluste zu vermeiden, müssen Anwender über eine Checkbox explizit bestätigen, dass ein aktuelles Backup (Dateien und Datenbank) angefertigt wurde, bevor Löschfunktionen freigeschaltet werden.
 *   **Whitelist-System:** Konfigurierbare Liste für Dateien, die niemals automatisch gelöscht werden dürfen (z.B. `paypal3.php`).
@@ -53,12 +54,13 @@ Im Gegensatz zu Cloud-basierten Lösungen arbeitet dieses Tool vollständig **lo
 *   **FTP über TLS (FTPS) & gehärteter Klartext-Fallback:** Standardmäßig wird bei FTP-Verbindungen zwingend eine sichere Verbindung via `FTPS` (`FTP_TLS` mit Datenkanal-Verschlüsselung `PROT P`) erzwungen. Schlägt der TLS-Handshake fehl, wird ein unverschlüsselter Klartext-Fallback aus Sicherheitsgründen standardmäßig blockiert (`InsecureFTPError`). Über eine explizite Option im Shop-Profil („Unverschlüsseltes FTP (Klartext-Fallback) erlauben“) kann der Anwender bei Bedarf Legacy-Server autorisieren. Unterstützung von dynamischen PASV-IPs bei Cluster- und Webhosting-Servern (`trust_server_pasv_ipv4_address`).
 *   **Strukturiertes Core-Subsystem:**
     * `core.hash_engine.HashCheckEngine`: Robuste Hash-Berechnung (SHA-256) über FTP/SFTP, UTF-8-Encoding, Directory-Traversal-Schutz und Malware-Heuristiken.
+    * `core.image_checker`: Rekursive Prüfung von Popup-Bildern (`images/product_images/popup_images` inkl. Unterordner) auf eine kürzeste Seite von mindestens 500 px sowie sicherer CSV-Export (`export_popup_images_csv`).
     * `core.logger.HealthCheckLogger`: Thread-sicheres JSON-Lines-Logging mit Profil-Isolation, Path-Traversal-Schutz (`pathlib.Path.resolve()`) und Context-Manager-Unterstützung (`with HealthCheckLogger(...)`).
     * `core.reporting`: Export strukturierter HTML- und PDF-Berichte mit robuster Entkopplung (`load_log_entries`), DoS-Begrenzung (`MAX_REPORT_ENTRIES`), strikter Content-Security-Policy (`default-src 'none'`), durchgängigem XSS-Escaping (`html.escape`), Statistik-Karten und Status-Farbcodierung.
 *   **Moderne GUI & UI-Architektur:** Benutzerfreundliche Oberfläche basierend auf **PySide6** mit vollständiger Service-Modularisierung:
     * `ui.network_service.NetworkService`: Zentralisiert die Netzwerk- und Protokoll-Logik (FTP/FTPS/SFTP), Verbindungstests, Gambio-Versionserkennung und Ressourcenfreigabe.
     * `ui.network_service.RemoteFileService`: Kapselt rekursive Remote-Operationen (sicheres Löschen von Dateien/Ordnern, Cache-Bereinigung, `.bak`-Suche, Logfile-Leseoperationen).
-    * `ui.workers`: Eigenständiges Modul für alle `QThread`-Hintergrund-Worker (`HealthCheckWorker`, `LegacyDeleteWorker`, `BakFileScannerWorker`, `LogfileWorker`), entkoppelt von der GUI-Ebene für maximale Testbarkeit.
+    * `ui.workers`: Eigenständiges Modul für alle `QThread`-Hintergrund-Worker (`HealthCheckWorker`, `LegacyDeleteWorker`, `BakFileScannerWorker`, `LogfileWorker`, `PopupImageScannerWorker`), entkoppelt von der GUI-Ebene für maximale Testbarkeit.
     * `ui.dialogs`: Vollständig typisierte Dialoge für Master-Passwort-Abfrage, Shop-Profil-Verwaltung mit automatischer Port-Anpassung je Protokoll (FTP/SFTP/HTTPS), Eingabevalidierung sowie modale Fehler-, Info- und Bestätigungsdialoge (`ask_confirmation`).
     * `ui.backup_manager.BackupManager`: Lokales ZIP-Backup-Management mit atomarer Archivierung, Metadaten-Auflistung, Zeitstempeln und striktem Schutz vor Directory Traversal und Zip-Slip-Attacken (`pathlib.Path.resolve()`).
     * `ui.backup_actions.BackupActions`: Sichere Download-Routinen zur Vorab-Sicherung entfernter Dateien vor Bereinigungsaktionen.
@@ -109,8 +111,9 @@ Health-Check-Modul/
 ├── config/
 │   └── config_manager.py     # Logik für verschlüsseltes Speichern/Laden
 ├── core/
-│   ├── __init__.py           # Paket-Exporte (HashCheckEngine, HealthCheckLogger, Reports)
+│   ├── __init__.py           # Paket-Exporte (HashCheckEngine, ImageChecker, HealthCheckLogger, Reports)
 │   ├── hash_engine.py        # Datei-Integrität, Baseline- und Update-Hashing
+│   ├── image_checker.py      # Rekursive Popup-Bilder-Größenprüfung (< 500px) & CSV-Export
 │   ├── logger.py             # Profilbezogenes JSON-Lines Logging mit Context-Manager
 │   └── reporting.py          # HTML- und PDF-Berichtsgenerierung (XSS-geschützt)
 ├── security/
@@ -125,7 +128,7 @@ Health-Check-Modul/
 │   ├── hc_php_version_check.php # PHP-Helper für Server-Versionsprüfung
 │   ├── main_window.py        # Hauptfenster, Navigation & Seiten
 │   ├── network_service.py    # NetworkService & RemoteFileService (TLS, Verbindung, Datei-Ops)
-│   └── workers.py            # QThread-Hintergrund-Worker (HealthCheck, Delete, BakScan, Logfile)
+│   └── workers.py            # QThread-Hintergrund-Worker (HealthCheck, Delete, BakScan, Logfile, PopupImages)
 ├── tests/                    # Automatisierte Tests (pytest)
 ├── logging_config.py         # Logging-Setup mit Sensitive-Filter
 └── README.md
@@ -211,6 +214,7 @@ python build.py
 
 * [x] Vorbereitung zum Übertragen des Projekts zu GitHub
 * [x] Übertragung zu GitHub und Bereitstellung des Releases v1.1.6
+* [x] Popup-Bilder-Check (Mindestgröße konfigurierbar, CSV-Export mit URL & Diagnose) sowie Security-/Performance-Audit (Release v1.2.0)
 
 ## 9. Lizenz
 

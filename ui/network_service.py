@@ -198,6 +198,8 @@ class NetworkService:
                 ssh.connect(host, port, user, pwd, timeout=timeout)
                 log(f"SSH-Verbindung zu {host}:{port} hergestellt. Öffne SFTP-Kanal...")
                 sftp = ssh.open_sftp()
+                # Referenz auf den SSHClient mitführen, damit close_connection den Socket sauber schließt
+                sftp._ssh_client = ssh
                 if r_path:
                     sftp.chdir(r_path)
                     log(f"SFTP-Verzeichnis gewechselt zu '{r_path}'.")
@@ -377,6 +379,20 @@ class NetworkService:
                         pass
             elif hasattr(conn, "close"):
                 conn.close()
+                ssh_client = getattr(conn, "_ssh_client", None)
+                if ssh_client is not None and hasattr(ssh_client, "close"):
+                    try:
+                        ssh_client.close()
+                    except Exception:
+                        pass
+                elif hasattr(conn, "get_channel"):
+                    try:
+                        channel = conn.get_channel()
+                        transport = channel.get_transport() if channel else None
+                        if transport is not None and hasattr(transport, "close"):
+                            transport.close()
+                    except Exception:
+                        pass
         except Exception as e:
             logger.debug("Fehler beim Schließen der Verbindung ignoriert: %s", e)
 

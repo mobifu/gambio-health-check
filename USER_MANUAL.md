@@ -137,6 +137,36 @@ Das Modul bietet die Möglichkeit, alte Logdateien aus dem Verzeichnis `logfiles
 
 ---
 
+## 8a. Popup-Bilder prüfen (Mindestgröße konfigurierbar, Standard: 500 px)
+Über den separaten Bereich **"Popup-Bilder Prüfung"** können Sie unabhängig vom vollständigen Health-Check alle Produkt-Popup-Bilder auf dem Server auf ausreichende Auflösung überprüfen. Die gewünschte Mindestgröße für die kürzeste Bildseite (Standard: **500 px**) lässt sich unter **Konfiguration → Allgemeine Einstellungen** individuell festlegen.
+
+1. **Popup-Bilder prüfen (< Mindestgröße):** Durchsucht rekursiv das Verzeichnis `images/product_images/popup_images` inklusive aller darin liegenden Unterordner nach unterstützten Bildformaten (`.jpg`, `.jpeg`, `.jfif`, `.png`, `.gif`, `.webp`, `.bmp`, `.tif`, `.tiff`, `.avif`). Bei Verbindungsabbrüchen durch den Server wird die Verbindung automatisch wiederhergestellt.
+2. **Prüfkriterium:** Für jedes Bild wird geprüft, ob die **kürzeste Seite mindestens der konfigurierten Mindestgröße** (Standard: 500 px) entspricht. Alle kleineren Bilder sowie Bilder, deren Größe nicht ermittelt werden konnte (inkl. Diagnose-Hinweis), werden erfasst und gemeldet.
+3. **CSV-Export:** Nach Abschluss des Scans bietet das Programm direkt das Speichern aller auffälligen Bilder (zu klein und nicht ermittelbar) als CSV-Datei an. Alternativ können Sie die Liste jederzeit über **"Ergebnis als CSV speichern"** exportieren (Spalten: `Status`, `URL`, `Pfad`, `Dateiname`, `Breite (px)`, `Höhe (px)`, `Kürzeste Seite (px)`, `Mindestgröße (px)`, `Hinweis`). Über die Spalte `URL` lassen sich die vollständigen Bildadressen direkt kopieren.
+
+### Vorgehen im Gambio-Shop, bis alle Bilder die eingestellte Mindestgröße erreichen
+Wenn die Prüfung zu kleine oder nicht ermittelbare Popup-Bilder meldet, gehen Sie im Gambio-Shop wie folgt vor:
+
+1. **CSV-Liste auswerten:** Öffnen Sie die exportierte CSV-Datei (z. B. in Excel oder LibreOffice) und prüfen Sie die Spalten **`Status`**, **`URL`** und **`Hinweis`**:
+   * **`Zu klein`**: Die kürzeste Bildseite unterschreitet die eingestellte Mindestgröße.
+   * **`Größe nicht ermittelbar`**: Prüfen Sie die Spalte **`Hinweis`** (z. B. leere 0-Byte-Datei, beschädigter Upload oder falsches Dateiformat).
+   * Über die Spalte **`URL`** können Sie betroffene Bilder direkt kopieren und im Browser prüfen.
+2. **Bild-Optionen im Gambio-Admin anpassen:**
+   * Öffnen Sie im Gambio-Admin **Einstellungen → Bild-Optionen**.
+   * Passen Sie dort die Werte für **Breite** und **Höhe der Artikel-Popup-Bilder** so lange nach oben an, bis alle Bilder nach der Neuberechnung die gewünschte Mindestgröße auf der kürzesten Seite erreichen, und speichern Sie die Einstellungen.
+   * *Hinweis:* Falls einzelne Originalbilder in `images/product_images/original_images/` selbst kleiner als die gewünschte Mindestgröße oder defekt sind, laden Sie für die betroffenen Artikel größere bzw. intakte Bilder neu hoch.
+3. **Image Processing ausführen:**
+   * Führen Sie im Gambio-Admin unter **Toolbox → Image Processing** das Image Processing aus, damit alle neuen Bildgrößen in `images/product_images/popup_images/` neu berechnet werden.
+4. **Gambio-Cache leeren & Prüfung wiederholen:**
+   * Leeren Sie unter **Toolbox → Cache** die Caches für **Seitenausgabe** und **Modulinformationen** und starten Sie anschließend den **Popup-Bilder-Check** erneut.
+   * Wiederholen Sie die Anpassung unter **Einstellungen → Bild-Optionen** und das **Image Processing** bei Bedarf so lange, bis alle Bilder die eingestellte Mindestgröße erreicht haben.
+
+> [!TIP]
+> **Hinweis bei vielen nicht ermittelbaren Bildern:**
+> Wenn sehr viele Bilder mit dem Status **`Größe nicht ermittelbar`** gemeldet werden, handelt es sich häufig um alte oder nicht mehr zugeordnete Bildreste auf dem Server. Öffnen Sie im Gambio-Admin **Toolbox → Artikelbilder löschen**, aktivieren Sie dort den unteren Punkt **"Alle nicht verwendeten Artikelbilder unwiderruflich löschen?"** und führen Sie die Bereinigung aus. Dadurch werden alle nicht verwendeten Artikelbilder entfernt, was die Fehlerquote beim anschließenden Check wesentlich verringert.
+
+---
+
 ## 9. Konfiguration & Whitelist
 Unter **"Konfiguration"** verwalten Sie Ihre Einstellungen:
 
@@ -161,6 +191,9 @@ Diese Liste gilt sowohl für die **Altlasten-Analyse** als auch für den **Integ
 
 ### Maximales Alter der Logfiles
 Legen Sie fest, nach wie vielen Tagen alte Dateien im `logfiles/` Ordner gelöscht werden sollen (Standard: 7 Tage). Diese Einstellung wird bei der Funktion "Alte Logfiles löschen" verwendet.
+
+### Mindestgröße Popup-Bilder (kürzeste Seite)
+Legen Sie fest, welche Mindestauflösung (in Pixeln) die kürzeste Seite von Produkt-Popup-Bildern in `images/product_images/popup_images` haben muss (Standard: **500 px**, Bereich: `1` bis `10000 px`). Dieser Wert wird beim separaten Popup-Bilder-Check und im CSV-Export verwendet.
 
 > [!TIP]
 > **Keine Panik bei Malware-Warnungen (False Positives):**

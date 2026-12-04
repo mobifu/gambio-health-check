@@ -39,7 +39,7 @@ jobs:
         shell: pwsh
         run: |
           $tagVersion = "${{ github.ref_name }}".TrimStart('v')
-          if (-not $tagVersion) { $tagVersion = "1.1.6" }
+          if (-not $tagVersion) { $tagVersion = "1.2.0" }
           python build.py --bump-version $tagVersion --non-interactive --skip-quality-gate
 
       - name: Create GitHub Release & Upload Assets

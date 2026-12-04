@@ -28,3 +28,18 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = "ui.*"
 ignore_errors = true
+
+[tool.vulture]
+min_confidence = 60
+paths = ["."]
+exclude = [
+    ".venv",
+    "venv",
+    "build",
+    "dist",
+    "dist_*",
+    "build_temp_*",
+    "HealthCheckModul-*",
+    "antigravity-standards",
+    "sichern.py",
+]

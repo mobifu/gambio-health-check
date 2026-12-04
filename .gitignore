@@ -17,13 +17,17 @@ venv/
 .pytest_cache/
 .pytest_cache_tmp/
 .pytest_temp/
+.mypy_cache/
+.ruff_cache/
 .file_snapshot.json
 .agignore
 .coverage
 
 # Lokale Hilfsskripte & Profile / Private Daten
 sichern.py
+license.key
 start_venv.bat
 profiles/
 *.log
+*.csv
 config.dat

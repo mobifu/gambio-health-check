@@ -21,6 +21,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "profiles": [],
     "excluded_files": "paypal3.php",
     "max_log_age": 7,
+    "min_popup_image_size": 500,
     "last_selected_profile_name": "",
 }
 
@@ -207,6 +208,23 @@ class ConfigManager:
         if not isinstance(days, int) or days < 0:
             raise ValueError("max_log_age muss ein nicht-negativer Integer sein.")
         self._data["max_log_age"] = days
+
+    def get_min_popup_image_size(self) -> int:
+        """
+        Gibt die konfigurierte Mindestgröße (kürzeste Seite in Pixeln) für Popup-Bilder zurück.
+        """
+        val = self._data.get("min_popup_image_size", DEFAULT_CONFIG["min_popup_image_size"])
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+            return val
+        return int(DEFAULT_CONFIG["min_popup_image_size"])
+
+    def set_min_popup_image_size(self, min_px: int) -> None:
+        """
+        Setzt die Mindestgröße (kürzeste Seite in Pixeln) für Popup-Bilder.
+        """
+        if isinstance(min_px, bool) or not isinstance(min_px, int) or min_px < 1 or min_px > 10000:
+            raise ValueError("min_popup_image_size muss eine ganze Zahl zwischen 1 und 10000 sein.")
+        self._data["min_popup_image_size"] = min_px
 
     def get_last_selected_profile_name(self) -> str:
         """

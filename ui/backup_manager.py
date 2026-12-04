@@ -42,7 +42,7 @@ class BackupManager:
         Validiert, dass ein Pfad innerhalb des base_dir liegt (Schutz gegen Path Traversal).
         """
         resolved = target_path.resolve()
-        if not str(resolved).startswith(str(self._base_dir)):
+        if not resolved.is_relative_to(self._base_dir):
             raise ValueError(f"Sicherheitsrisiko erkannt: Pfad liegt außerhalb des Backup-Verzeichnisses: {resolved}")
         return resolved
 
@@ -143,9 +143,9 @@ class BackupManager:
         extracted_files: list[str] = []
         with zipfile.ZipFile(archive_path, "r") as zipf:
             for member in zipf.infolist():
-                # Schutz gegen Zip Slip
+                # Schutz gegen Zip Slip (strikt via is_relative_to gegen Prefix-Bypass)
                 member_target = (resolved_target / member.filename).resolve()
-                if not str(member_target).startswith(str(resolved_target)):
+                if not member_target.is_relative_to(resolved_target):
                     raise ValueError(f"Zip Slip Versuch erkannt: {member.filename}")
 
                 zipf.extract(member, resolved_target)

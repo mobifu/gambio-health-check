@@ -23,6 +23,7 @@ from ui.main_window import (
     LogfileWorker,
     MainWindow,
     ManualPage,
+    PopupImageScannerWorker,
     UpdateAnalysisPage,
     open_path,
 )
@@ -41,6 +42,7 @@ __all__ = [
     "ManualPage",
     "MasterPasswordDialog",
     "NetworkService",
+    "PopupImageScannerWorker",
     "RemoteFileService",
     "ShopProfileDialog",
     "UpdateAnalysisPage",

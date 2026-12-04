@@ -637,8 +637,6 @@ def test_permission_denied_robustness(page):
 
 def test_network_timeout_robustness(page):
     """Testet das Verhalten der Verbindungsprüfung bei Timeouts."""
-    import socket
-
     profile = {
         "protocol": "FTP",
         "host": "ftp.example.com",

@@ -296,6 +296,14 @@ class TestNetworkServiceClose:
         mock_sftp.close.assert_called_once()
         mock_ssh.close.assert_called_once()
 
+    def test_close_connection_sftp_with_attached_ssh_client(self) -> None:
+        mock_ssh = MagicMock()
+        mock_sftp = MagicMock(spec=["close", "get_channel"])
+        mock_sftp._ssh_client = mock_ssh
+        NetworkService.close_connection(mock_sftp)
+        mock_sftp.close.assert_called_once()
+        mock_ssh.close.assert_called_once()
+
     def test_close_connection_none_does_not_raise(self) -> None:
         NetworkService.close_connection(None)
 

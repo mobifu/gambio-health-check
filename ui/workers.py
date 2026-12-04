@@ -11,14 +11,21 @@ from __future__ import annotations
 
 import datetime
 import ftplib  # nosec B402 # Typ-Prüfungen für FTP-Verbindungen
-import io
 import logging
 import stat
+import time
 from typing import Any, Optional
 
 from PySide6.QtCore import QThread, Signal
 
 from core.hash_engine import HashCheckEngine
+from core.image_checker import (
+    MIN_SHORTEST_SIDE_PX,
+    POPUP_IMAGES_DIR,
+    PopupImageIssue,
+    PopupImageScanReport,
+    scan_popup_images,
+)
 from core.logger import HealthCheckLogger
 from ui.network_service import NetworkService, RemoteFileService
 
@@ -328,6 +335,9 @@ class BakFileScannerWorker(QThread):
     Worker-Thread zum Scannen nach .bak Dateien auf dem Server.
     """
 
+    MAX_UI_MATCH_LINES: int = 50
+    PROGRESS_MIN_INTERVAL_SEC: float = 0.1
+
     progress_signal = Signal(str)
     result_signal = Signal(str, str)
     finished_signal = Signal(list)
@@ -358,17 +368,36 @@ class BakFileScannerWorker(QThread):
 
             self.progress_signal.emit("Starte rekursiven Scan nach .bak Dateien...")
 
+            last_progress_ts = 0.0
+            emitted_matches = 0
+
+            def on_progress(message: str) -> None:
+                nonlocal last_progress_ts
+                now = time.monotonic()
+                if now - last_progress_ts >= self.PROGRESS_MIN_INTERVAL_SEC:
+                    last_progress_ts = now
+                    self.progress_signal.emit(message)
+
             def on_match(file_item: str) -> None:
-                self.bak_files.append(file_item)
-                self.result_signal.emit(f".bak Datei gefunden: {file_item}", "warn")
+                nonlocal emitted_matches
+                if emitted_matches < self.MAX_UI_MATCH_LINES:
+                    self.result_signal.emit(f".bak Datei gefunden: {file_item}", "warn")
+                emitted_matches += 1
 
             self.bak_files = RemoteFileService.scan_bak_files(
                 conn=conn,
                 current_path=".",
                 is_cancelled=lambda: self._is_cancelled,
-                progress_cb=self.progress_signal.emit,
+                progress_cb=on_progress,
                 match_cb=on_match,
             )
+
+            hidden_matches = len(self.bak_files) - self.MAX_UI_MATCH_LINES
+            if hidden_matches > 0:
+                self.result_signal.emit(
+                    f"... sowie {hidden_matches} weitere .bak Dateien.",
+                    "warn",
+                )
 
             if not self._is_cancelled:
                 self.result_signal.emit(
@@ -389,6 +418,8 @@ class LogfileWorker(QThread):
     """
     Worker-Thread zum Scannen und Bereinigen von Logfiles auf dem Server.
     """
+
+    MAX_LOGFILE_READ_BYTES: int = 10 * 1024 * 1024  # 10 MB DoS-Limit pro Logdatei
 
     progress_signal = Signal(str)
     result_signal = Signal(str, str)
@@ -476,12 +507,18 @@ class LogfileWorker(QThread):
                     try:
                         content = b""
                         if isinstance(conn, ftplib.FTP):
-                            r_io = io.BytesIO()
-                            conn.retrbinary(f"RETR {name}", r_io.write)
-                            content = r_io.getvalue()
+                            r_buf = bytearray()
+
+                            def _collect_log_chunk(chunk: bytes, target: bytearray = r_buf) -> None:
+                                remaining = self.MAX_LOGFILE_READ_BYTES - len(target)
+                                if remaining > 0:
+                                    target.extend(chunk[:remaining])
+
+                            conn.retrbinary(f"RETR {name}", _collect_log_chunk)
+                            content = bytes(r_buf)
                         else:
                             with conn.open(name, "rb") as remote_file:
-                                content = remote_file.read()
+                                content = remote_file.read(self.MAX_LOGFILE_READ_BYTES)
 
                         lines_content = content.splitlines()
                         for i, line in enumerate(lines_content):
@@ -501,9 +538,178 @@ class LogfileWorker(QThread):
             self.finished_signal.emit(self.errors_found, self.files_deleted)
 
 
+class PopupImageScannerWorker(QThread):
+    """
+    Worker-Thread zur rekursiven Prüfung der Popup-Bilder in
+    `images/product_images/popup_images` (inkl. Unterordner) auf eine
+    Mindestgröße der kürzesten Seite (Standard: 500 px).
+    """
+
+    MAX_UI_ISSUE_LINES: int = 50
+    MAX_UI_UNREADABLE_LINES: int = 20
+    PROGRESS_MIN_INTERVAL_SEC: float = 0.1
+
+    progress_signal = Signal(str)
+    result_signal = Signal(str, str)
+    finished_signal = Signal(object)  # PopupImageScanReport
+    cancelled_signal = Signal()
+
+    def __init__(
+        self,
+        page_instance: Any,
+        profile: dict[str, Any],
+        min_shortest_side: int = MIN_SHORTEST_SIDE_PX,
+        base_dir: str = POPUP_IMAGES_DIR,
+    ) -> None:
+        super().__init__()
+        self.page = page_instance
+        self.profile = profile
+        self.min_shortest_side = min_shortest_side
+        self.base_dir = base_dir
+        self._is_cancelled: bool = False
+        self.too_small_images: list[PopupImageIssue] = []
+        self.report: PopupImageScanReport | None = None
+
+    def cancel(self) -> None:
+        """Setzt das Abbruch-Flag und benachrichtigt die Oberfläche."""
+        self._is_cancelled = True
+        self.cancelled_signal.emit()
+
+    def run(self) -> None:
+        conn = None
+        report = PopupImageScanReport(base_dir=self.base_dir, min_required=self.min_shortest_side)
+        try:
+            self.progress_signal.emit(f"Verbinde für Popup-Bilder-Prüfung: {self.profile.get('shop_name')}")
+            conn, _ = self.page._check_connection(self.profile, self.result_signal)
+            if not conn:
+                self.report = report
+                return
+
+            if self._is_cancelled:
+                report.cancelled = True
+                self.report = report
+                return
+
+            self.progress_signal.emit(f"Durchsuche '{self.base_dir}' inkl. Unterordner...")
+
+            last_progress_ts = 0.0
+            emitted_issues = 0
+            emitted_unreadable = 0
+
+            def on_progress(message: str) -> None:
+                nonlocal last_progress_ts
+                now = time.monotonic()
+                if now - last_progress_ts >= self.PROGRESS_MIN_INTERVAL_SEC:
+                    last_progress_ts = now
+                    self.progress_signal.emit(message)
+
+            def on_issue(issue: PopupImageIssue) -> None:
+                nonlocal emitted_issues
+                if emitted_issues < self.MAX_UI_ISSUE_LINES:
+                    self.result_signal.emit(
+                        f"Popup-Bild zu klein ({issue.width}x{issue.height} px, kürzeste Seite "
+                        f"{issue.shortest_side} px < {issue.min_required} px): {issue.path}",
+                        "warn",
+                    )
+                emitted_issues += 1
+
+            def on_unreadable(img_path: str) -> None:
+                nonlocal emitted_unreadable
+                if emitted_unreadable < self.MAX_UI_UNREADABLE_LINES:
+                    self.result_signal.emit(f"Bildabmessungen konnten nicht ermittelt werden: {img_path}", "warn")
+                emitted_unreadable += 1
+
+            def on_reconnect() -> Any:
+                nonlocal conn
+                NetworkService.close_connection(conn)
+                conn = None
+                self.progress_signal.emit("Verbindung unterbrochen – stelle Verbindung wieder her...")
+                new_conn, _ = NetworkService.create_remote_connection(
+                    profile=self.profile,
+                    log_callback=lambda msg, status: logger.debug("[Popup-Scan Reconnect %s] %s", status, msg),
+                    progress_callback=on_progress,
+                )
+                conn = new_conn
+                return new_conn
+
+            report = scan_popup_images(
+                conn=conn,
+                base_dir=self.base_dir,
+                min_shortest_side=self.min_shortest_side,
+                is_cancelled=lambda: self._is_cancelled,
+                progress_cb=on_progress,
+                issue_cb=on_issue,
+                unreadable_cb=on_unreadable,
+                use_qt_fallback=False,
+                reconnect_cb=on_reconnect,
+            )
+            self.report = report
+            self.too_small_images = list(report.too_small_images)
+
+            hidden_issues = len(report.too_small_images) - self.MAX_UI_ISSUE_LINES
+            if hidden_issues > 0:
+                self.result_signal.emit(
+                    f"... sowie {hidden_issues} weitere zu kleine Popup-Bilder "
+                    f"(alle {len(report.too_small_images)} Einträge werden beim CSV-Export gespeichert).",
+                    "warn",
+                )
+
+            hidden_unreadable = len(report.unreadable_files) - self.MAX_UI_UNREADABLE_LINES
+            if hidden_unreadable > 0:
+                self.result_signal.emit(
+                    f"... sowie {hidden_unreadable} weitere nicht lesbare Bilddatei(en) "
+                    f"(alle {len(report.unreadable_files)} Einträge werden beim CSV-Export gespeichert).",
+                    "warn",
+                )
+
+            if report.reconnect_count > 0:
+                self.result_signal.emit(
+                    f"Hinweis: Verbindung wurde während des Scans {report.reconnect_count}x automatisch wiederhergestellt.",
+                    "ok",
+                )
+
+            if report.directory_missing:
+                self.result_signal.emit(
+                    f"Verzeichnis '{self.base_dir}' wurde auf dem Server nicht gefunden.",
+                    "error",
+                )
+                self.progress_signal.emit("Popup-Bilder-Ordner nicht gefunden.")
+            elif report.cancelled:
+                self.result_signal.emit("Popup-Bilder-Prüfung abgebrochen.", "warn")
+                self.progress_signal.emit("Popup-Bilder-Prüfung abgebrochen.")
+            elif report.total_images == 0:
+                self.result_signal.emit(
+                    f"Keine unterstützten Bilddateien in '{self.base_dir}' (inkl. Unterordner) gefunden.",
+                    "ok",
+                )
+                self.progress_signal.emit("Popup-Bilder-Prüfung fertig (0 Bilder gefunden).")
+            else:
+                small_count = len(report.too_small_images)
+                unreadable_count = len(report.unreadable_files)
+                status = "ok" if (small_count == 0 and unreadable_count == 0) else "warn"
+                unreadable_suffix = f", {unreadable_count} nicht ermittelbar" if unreadable_count > 0 else ""
+                self.result_signal.emit(
+                    f"Popup-Bilder-Prüfung abgeschlossen: {report.checked_images}/{report.total_images} Bilder "
+                    f"in {report.scanned_dirs} Ordner(n) geprüft, {small_count} Bild(er) unter "
+                    f"{self.min_shortest_side} px (kürzeste Seite){unreadable_suffix}.",
+                    status,
+                )
+                self.progress_signal.emit(
+                    f"Popup-Bilder-Prüfung fertig ({small_count} unter {self.min_shortest_side} px{unreadable_suffix})."
+                )
+        except Exception as e:  # noqa: BLE001
+            self.result_signal.emit(f"Fehler bei der Popup-Bilder-Prüfung: {e!s}", "error")
+            self.progress_signal.emit("Fehler bei der Popup-Bilder-Prüfung.")
+            self.report = report
+        finally:
+            NetworkService.close_connection(conn)
+            self.finished_signal.emit(self.report or report)
+
+
 __all__ = [
     "BakFileScannerWorker",
     "HealthCheckWorker",
     "LegacyDeleteWorker",
     "LogfileWorker",
+    "PopupImageScannerWorker",
 ]

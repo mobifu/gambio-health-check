@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -267,7 +268,9 @@ def load_previous_snapshot(snapshot_file: Path | str = SNAPSHOT_FILE) -> dict[st
     target = Path(snapshot_file).resolve()
     if target.is_file():
         try:
-            return json.loads(target.read_text(encoding="utf-8"))
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return {str(k): str(v) for k, v in loaded.items()}
         except (json.JSONDecodeError, OSError) as err:
             logger.warning("Snapshot-Datei %s beschädigt: %s", target, err)
     return {}
@@ -358,7 +361,7 @@ def find_all_python_files(directory: Path | str = SOURCE_DIR) -> list[str]:
     return sorted(python_files)
 
 
-def create_cython_extensions(python_files: list[str | Path]) -> list[Any]:
+def create_cython_extensions(python_files: Sequence[str | Path]) -> list[Any]:
     """Erstellt Cython-Extension-Objekte für die übergebenen Python-Dateien."""
     try:
         from setuptools import Extension
@@ -525,7 +528,7 @@ def run_build_process(
         python_files = find_all_python_files(SOURCE_DIR)
 
         script_name = Path(__file__).name
-        excluded_from_cython = {script_name, "app.py", "pytest.ini"}
+        excluded_from_cython = {script_name, "app.py", "pytest.ini", "sichern.py", "vulture_whitelist.py"}
 
         filtered_files: list[str] = []
         for f in python_files:
